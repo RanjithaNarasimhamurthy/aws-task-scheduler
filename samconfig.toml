@@ -1,0 +1,15 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "aws-task-scheduler"
+resolve_s3 = true
+s3_prefix = "aws-task-scheduler"
+region = "us-west-2"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+disable_rollback = true
+parameter_overrides = "StageName=\"prod\""
+image_repositories = []
+
+[default.global.parameters]
+region = "us-west-2"

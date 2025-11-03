@@ -1,0 +1,244 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless distributed task scheduler with API Gateway, Lambda, DynamoDB,
+  and EventBridge Scheduler
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME:
+          Ref: SchedulesTable
+Resources:
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName:
+        Ref: StageName
+      EndpointConfiguration: REGIONAL
+      Cors: '''*'''
+      Auth:
+        DefaultAuthorizer: NONE
+        AddDefaultAuthorizerToCorsPreflight: false
+  SchedulesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName:
+        Fn::Sub: schedules-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+      - AttributeName: pk
+        AttributeType: S
+      KeySchema:
+      - AttributeName: pk
+        KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+  OnScheduledInvokeFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: OnScheduledInvokeFn
+      Handler: on_scheduled_invoke.lambda_handler
+      Policies:
+      - DynamoDBCrudPolicy:
+          TableName:
+            Ref: SchedulesTable
+      Events:
+        TestInvoke:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: Api
+            Path: /test/invoke
+            Method: post
+    Metadata:
+      SamResourceId: OnScheduledInvokeFn
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: scheduler.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: AllowInvokeTargetLambda
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource:
+              Fn::GetAtt:
+              - OnScheduledInvokeFn
+              - Arn
+  CreateScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: CreateScheduleFn
+      Handler: api_create_schedule.lambda_handler
+      Environment:
+        Variables:
+          TARGET_LAMBDA_ARN:
+            Fn::GetAtt:
+            - OnScheduledInvokeFn
+            - Arn
+          SCHEDULER_ROLE_ARN:
+            Fn::GetAtt:
+            - SchedulerInvokeRole
+            - Arn
+      Policies:
+      - DynamoDBCrudPolicy:
+          TableName:
+            Ref: SchedulesTable
+      - Statement:
+          Effect: Allow
+          Action:
+          - scheduler:CreateSchedule
+          Resource: '*'
+      - Statement:
+          Effect: Allow
+          Action: iam:PassRole
+          Resource:
+            Fn::GetAtt:
+            - SchedulerInvokeRole
+            - Arn
+          Condition:
+            StringEquals:
+              iam:PassedToService: scheduler.amazonaws.com
+      Events:
+        ApiPost:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: Api
+            Path: /schedules
+            Method: post
+    Metadata:
+      SamResourceId: CreateScheduleFn
+  UpdateScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: UpdateScheduleFn
+      Handler: api_update_schedule.lambda_handler
+      Environment:
+        Variables:
+          TARGET_LAMBDA_ARN:
+            Fn::GetAtt:
+            - OnScheduledInvokeFn
+            - Arn
+          SCHEDULER_ROLE_ARN:
+            Fn::GetAtt:
+            - SchedulerInvokeRole
+            - Arn
+      Policies:
+      - DynamoDBCrudPolicy:
+          TableName:
+            Ref: SchedulesTable
+      - Statement:
+          Effect: Allow
+          Action:
+          - scheduler:UpdateSchedule
+          - scheduler:CreateSchedule
+          - scheduler:DeleteSchedule
+          Resource: '*'
+      - Statement:
+          Effect: Allow
+          Action: iam:PassRole
+          Resource:
+            Fn::GetAtt:
+            - SchedulerInvokeRole
+            - Arn
+          Condition:
+            StringEquals:
+              iam:PassedToService: scheduler.amazonaws.com
+      Events:
+        ApiPatch:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: Api
+            Path: /schedules/{id}
+            Method: patch
+    Metadata:
+      SamResourceId: UpdateScheduleFn
+  CancelScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: CancelScheduleFn
+      Handler: api_cancel_schedule.lambda_handler
+      Environment:
+        Variables:
+          TARGET_LAMBDA_ARN:
+            Fn::GetAtt:
+            - OnScheduledInvokeFn
+            - Arn
+          SCHEDULER_ROLE_ARN:
+            Fn::GetAtt:
+            - SchedulerInvokeRole
+            - Arn
+      Policies:
+      - DynamoDBCrudPolicy:
+          TableName:
+            Ref: SchedulesTable
+      - Statement:
+          Effect: Allow
+          Action:
+          - scheduler:DeleteSchedule
+          Resource: '*'
+      Events:
+        ApiDelete:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: Api
+            Path: /schedules/{id}
+            Method: delete
+    Metadata:
+      SamResourceId: CancelScheduleFn
+  GetScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: GetScheduleFn
+      Handler: api_get_schedule.lambda_handler
+      Policies:
+      - DynamoDBReadPolicy:
+          TableName:
+            Ref: SchedulesTable
+      Events:
+        ApiGet:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: Api
+            Path: /schedules/{id}
+            Method: get
+    Metadata:
+      SamResourceId: GetScheduleFn
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint
+    Value:
+      Fn::Sub: https://${Api}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
+  TargetLambdaArn:
+    Description: The ARN of the Lambda invoked by schedules
+    Value:
+      Fn::GetAtt:
+      - OnScheduledInvokeFn
+      - Arn
+  SchedulerInvokeRoleArn:
+    Description: The role that EventBridge Scheduler uses to invoke the target
+    Value:
+      Fn::GetAtt:
+      - SchedulerInvokeRole
+      - Arn

@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless distributed task scheduler with API Gateway, Lambda, DynamoDB, and EventBridge Scheduler
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref SchedulesTable
+
+Resources:
+  # -------- Shared API (REGIONAL, no auth, CORS on) --------
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref StageName
+      EndpointConfiguration: REGIONAL
+      Cors: "'*'"
+      Auth:
+        DefaultAuthorizer: NONE
+        AddDefaultAuthorizerToCorsPreflight: false
+
+  # -------- DynamoDB table to store schedules metadata --------
+  SchedulesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub schedules-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # -------- Target Lambda (invoked at fire time by EventBridge Scheduler) --------
+  OnScheduledInvokeFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: on_scheduled_invoke.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchedulesTable
+      Events:
+        # Optional: test endpoint to invoke directly (can remove in prod)
+        TestInvoke:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /test/invoke
+            Method: post
+
+  # -------- Role that EventBridge Scheduler assumes to invoke the target Lambda --------
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AllowInvokeTargetLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt OnScheduledInvokeFn.Arn
+
+  # -------- API Lambdas --------
+  CreateScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: api_create_schedule.lambda_handler
+      Environment:
+        Variables:
+          TARGET_LAMBDA_ARN: !GetAtt OnScheduledInvokeFn.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchedulesTable
+        - Statement:
+            Effect: Allow
+            Action:
+              - scheduler:CreateSchedule
+            Resource: "*"
+        # Allow passing the SchedulerInvokeRole to EventBridge Scheduler
+        - Statement:
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt SchedulerInvokeRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: scheduler.amazonaws.com
+      Events:
+        ApiPost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /schedules
+            Method: post
+
+  UpdateScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: api_update_schedule.lambda_handler
+      Environment:
+        Variables:
+          TARGET_LAMBDA_ARN: !GetAtt OnScheduledInvokeFn.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchedulesTable
+        - Statement:
+            Effect: Allow
+            Action:
+              - scheduler:UpdateSchedule
+              - scheduler:CreateSchedule
+              - scheduler:DeleteSchedule
+            Resource: "*"
+        # Allow passing the SchedulerInvokeRole to EventBridge Scheduler
+        - Statement:
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt SchedulerInvokeRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: scheduler.amazonaws.com
+      Events:
+        ApiPatch:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /schedules/{id}
+            Method: patch
+
+  CancelScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: api_cancel_schedule.lambda_handler
+      Environment:
+        Variables:
+          TARGET_LAMBDA_ARN: !GetAtt OnScheduledInvokeFn.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchedulesTable
+        - Statement:
+            Effect: Allow
+            Action:
+              - scheduler:DeleteSchedule
+            Resource: "*"
+      Events:
+        ApiDelete:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /schedules/{id}
+            Method: delete
+
+  GetScheduleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: api_get_schedule.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref SchedulesTable
+      Events:
+        ApiGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /schedules/{id}
+            Method: get
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+  TargetLambdaArn:
+    Description: The ARN of the Lambda invoked by schedules
+    Value: !GetAtt OnScheduledInvokeFn.Arn
+  SchedulerInvokeRoleArn:
+    Description: The role that EventBridge Scheduler uses to invoke the target
+    Value: !GetAtt SchedulerInvokeRole.Arn
